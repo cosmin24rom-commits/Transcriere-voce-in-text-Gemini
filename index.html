@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' https://generativelanguage.googleapis.com;">
+  <title>Transcriere Voce în Text</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: Arial, sans-serif;
+      background: #0d1117;
+      color: #c9d1d9;
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .header { background: #161b22; padding: 14px; text-align: center; }
+    .header h1 { color: #58a6ff; font-size: 18px; }
+    .header p  { color: #6e7681; font-size: 10px; margin-top: 3px; }
+
+    .btn-section { padding: 22px 20px 0; text-align: center; }
+    #btn {
+      background: #238636; color: white; border: none;
+      font-size: 16px; font-weight: bold;
+      padding: 14px 36px; cursor: pointer;
+      border-radius: 4px; font-family: Arial, sans-serif; min-width: 200px;
+    }
+    #btn:hover { background: #2ea043; }
+    #btn.stop  { background: #da3633; }
+    #btn.stop:hover { background: #b91c1c; }
+    .hint { color: #6e7681; font-size: 9px; margin-top: 8px; }
+
+    #status {
+      text-align: center; padding: 10px 20px 4px;
+      font-size: 10px; color: #3fb950; min-height: 24px;
+    }
+
+    .preview-section {
+      margin: 6px 15px 10px; background: #161b22;
+      border-radius: 4px; padding: 8px 10px; flex: 1;
+    }
+    .preview-label { color: #6e7681; font-size: 9px; margin-bottom: 4px; }
+    #preview { font-size: 12px; min-height: 80px; word-wrap: break-word; line-height: 1.5; }
+    #interim { font-size: 12px; color: #8b949e; font-style: italic; word-wrap: break-word; line-height: 1.5; }
+
+    .bar-wrap { height: 6px; background: #0d1117; }
+    #bar { height: 6px; background: #238636; width: 0; transition: width 20ms; }
+  </style>
+</head>
+<body>
+
+<div class="header">
+  <h1>Transcriere Voce în Text</h1>
+  <p>Google Speech  •  Română  •  Real-Time</p>
+</div>
+
+<div class="btn-section">
+  <button id="btn" onclick="toggle()">▶&nbsp;&nbsp;&nbsp;&nbsp;Pornește</button>
+  <div class="hint">sau apasă &nbsp;F9&nbsp; oriunde pe ecran</div>
+</div>
+
+<div id="status">Gata. Click în câmpul de text, apoi F9 sau butonul de mai sus.</div>
+
+<div class="preview-section">
+  <div class="preview-label">Text transcris:</div>
+  <div id="interim"></div>
+  <div id="preview"></div>
+</div>
+
+<div class="bar-wrap"><div id="bar"></div></div>
+
+<script>
+  let isListening  = false;
+  let apiKey       = '';
+  let geminiKey    = '';
+  let audioCtx     = null;
+  let mediaStream  = null;
+  let processor    = null;
+  let animFrame    = null;
+  let pulseW = 0, pulseDir = 1;
+  let finalBuffer  = '';
+  let geminiTimer  = null;
+  const DEBOUNCE_MS = 800;
+
+  window.api.loadConfig().then(cfg => {
+    apiKey    = cfg.google_api_key  || '';
+    geminiKey = cfg.gemini_api_key  || '';
+  });
+
+  function toggle() {
+    if (isListening) window.api.uiStop();
+    else             window.api.uiStart();
+  }
+
+  // ── Float32 PCM → Int16 PCM ─────────────────────────────────────────────
+  function floatTo16PCM(float32) {
+    const out = new Int16Array(float32.length);
+    for (let i = 0; i < float32.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32[i]));
+      out[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    return out;
+  }
+
+  // ── Downsample Float32 array from srcRate to 16000 ──────────────────────
+  function downsample(buf, srcRate) {
+    if (srcRate === 16000) return buf;
+    const ratio   = srcRate / 16000;
+    const outLen  = Math.floor(buf.length / ratio);
+    const out     = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) out[i] = buf[Math.floor(i * ratio)];
+    return out;
+  }
+
+  async function startRecognition() {
+    if (!apiKey) { setStatus('Lipsește cheia API în config.json!', '#e74c3c'); return; }
+    isListening = true;
+    setBtn(true);
+    setStatus('🔴  Ascult... vorbește!', '#e74c3c');
+    startPulse();
+
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      audioCtx    = new AudioContext();
+      const src   = audioCtx.createMediaStreamSource(mediaStream);
+
+      // ScriptProcessorNode — capturăm PCM raw și trimitem la main process
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      src.connect(processor);
+      processor.connect(audioCtx.destination);
+
+      processor.onaudioprocess = (e) => {
+        if (!isListening) return;
+        const raw       = e.inputBuffer.getChannelData(0);
+        const ds        = downsample(raw, audioCtx.sampleRate);
+        const int16     = floatTo16PCM(ds);
+        window.api.sendAudioChunk(int16.buffer);
+      };
+
+      window.api.startStream(apiKey);
+    } catch (err) {
+      setStatus('Eroare microfon: ' + err.message, '#e74c3c');
+      isListening = false; setBtn(false); stopPulse();
+    }
+  }
+
+  // ── Interim results — afișaj live ────────────────────────────────────────
+  window.api.onSpeechResult(({ transcript, isFinal }) => {
+    if (!isListening) return;
+
+    if (!isFinal) {
+      // Arată live textul curent (interim) în italic
+      setInterim(transcript);
+      return;
+    }
+
+    // Acumulăm finalele — nu trimitem la Gemini pentru fiecare 3 cuvinte
+    setInterim('');
+    finalBuffer += (finalBuffer ? ' ' : '') + transcript;
+    setPreview(finalBuffer); // Text brut vizibil imediat în preview
+
+    // Resetăm debounce-ul — trimitem la Gemini doar după 800ms fără cuvinte noi
+    clearTimeout(geminiTimer);
+    geminiTimer = setTimeout(async () => {
+      const bloc = finalBuffer.trim();
+      if (!bloc) return;
+      finalBuffer = '';
+      setStatus('⏳  Corectez...', '#f39c12');
+      const text = await fixWithGemini(bloc);
+      window.api.pasteText(text + ' ');
+      setPreview(text);
+      setTimeout(() => {
+        if (isListening) { setStatus('🔴  Ascult... vorbește!', '#e74c3c'); setPreview(''); }
+      }, 1200);
+    }, DEBOUNCE_MS);
+  });
+
+  window.api.onSpeechError((msg) => {
+    if (isListening) setStatus('⚠ ' + msg, '#e74c3c');
+  });
+
+  async function fixWithGemini(text) {
+    if (!geminiKey) return text;
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text:
+              `Corectează textul următor transcris din voce în limba română. Adaugă: punctuație (virgule, puncte, semne de întrebare), litere mari la început de propoziție, cratimele corecte (s-a, n-am, du-te etc.) și diacriticele corecte (ă, â, î, ș, ț). Nu schimba cuvintele, nu adăuga și nu șterge nimic altceva. Răspunde DOAR cu textul corectat, fără ghilimele sau explicații:\n${text}`
+            }] }],
+            generationConfig: { temperature: 0, maxOutputTokens: 2000, thinkingConfig: { thinkingBudget: 0 } }
+          })
+        }
+      );
+      const d = await resp.json();
+      const result = d.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      return result || text;
+    } catch (_) { return text; }
+  }
+
+  function stopRecognition() {
+    isListening = false;
+    if (processor) { try { processor.disconnect(); } catch (_) {} processor = null; }
+    if (audioCtx)  { try { audioCtx.close(); }       catch (_) {} audioCtx  = null; }
+    if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+    window.api.stopStream();
+    clearTimeout(geminiTimer);
+    finalBuffer = '';
+    setBtn(false);
+    setStatus('Oprit.', '#8b949e');
+    stopPulse();
+    setInterim('');
+    setPreview('');
+  }
+
+  function setBtn(on) {
+    const b = document.getElementById('btn');
+    if (on) { b.innerHTML = '⏹&nbsp;&nbsp;&nbsp;&nbsp;Oprește'; b.className = 'stop'; }
+    else    { b.innerHTML = '▶&nbsp;&nbsp;&nbsp;&nbsp;Pornește'; b.className = ''; }
+  }
+  function setStatus(txt, color) {
+    const el = document.getElementById('status');
+    el.textContent = txt; el.style.color = color || '#3fb950';
+  }
+  function setPreview(txt)  { document.getElementById('preview').textContent = txt; }
+  function setInterim(txt)  { document.getElementById('interim').textContent = txt; }
+
+  function startPulse() {
+    const bar = document.getElementById('bar');
+    pulseW = 0; pulseDir = 1;
+    function step() {
+      if (!isListening) { bar.style.width = '0'; return; }
+      pulseW += 12 * pulseDir;
+      if (pulseW >= 500) { pulseW = 500; pulseDir = -1; }
+      if (pulseW <= 0)   { pulseW = 0;   pulseDir =  1; }
+      bar.style.width = pulseW + 'px';
+      requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+  function stopPulse() { document.getElementById('bar').style.width = '0'; }
+
+  window.api.onDoStart(() => startRecognition());
+  window.api.onDoStop(()  => stopRecognition());
+</script>
+</body>
+</html>
